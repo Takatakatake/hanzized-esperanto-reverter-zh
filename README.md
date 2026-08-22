@@ -1,5 +1,10 @@
 # 汉字化世界语 → 字母转换应用
 
+> **2026-08-22 全面更新**：本应用已与日语版 [kanjized-esperanto-reverter](https://github.com/Takatakatake/kanjized-esperanto-reverter) 完全同步——
+> 转换核心、`PEJVO/PIV 2026-06-20` 词典（10,636 行，随 [kanji-esperanto-monaco](https://github.com/Takatakatake/kanji-esperanto-monaco) 的 all.json 同步）
+> 与单元测试/CI 均为同一套，仅界面为中文。旧版（2,864 条词典，bon=好 时代）已被替换：现行分配中 bon=良（好 分配给 amator），
+> hom 为不带识别符的 人（人ᴾ=person、人ᴼ=oni）。
+
 ## 概述
 这是一个Streamlit应用程序，用于将用汉字表示的世界语词根还原为原始字母表示。
 
@@ -7,7 +12,7 @@
 - ✅ 使用默认对照表
 - ✅ 支持上传自定义CSV文件
 - ✅ 支持汉字和字母混合的文本
-- ✅ 正确处理特殊字符（ʜ, ɪ, ʟ, ᴠ等）
+- ✅ 正确处理上标识别符（ᴬ、ᴷ、ᴾ、ᴼ 等）
 - ✅ 转换结果全部输出为小写
 - ✅ 可下载为文本文件
 

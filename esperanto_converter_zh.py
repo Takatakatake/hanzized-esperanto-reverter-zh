@@ -1,215 +1,392 @@
-import streamlit as st
+"""汉字化世界语 → 字母转换器（中文版）
+
+基于日语版 kanjized-esperanto-reverter（r33, monaco 151bf3c 追随）移植，
+仅将界面文字改为中文；转换逻辑与词典完全一致。2026-08-22 全面更新。
+"""
+from __future__ import annotations
+
+import string
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List
+
 import pandas as pd
-import io
-import re
+import streamlit as st
 
-# 页面设置
-st.set_page_config(
-    page_title="汉字化世界语 → 字母转换器",
-    page_icon="🔤",
-    layout="wide"
-)
 
-def load_default_csv():
-    """加载默认CSV文件"""
-    default_csv_path = "./エスペラント語根-漢字対応表_スニペット用最小限.csv"
-    try:
-        df = pd.read_csv(default_csv_path, header=None, names=['esperanto', 'kanji'])
-        return df
-    except Exception as e:
-        st.error(f"加载默认CSV文件失败：{e}")
-        return None
+ROOT = Path(__file__).resolve().parent
+LEGACY_CSV = ROOT / "エスペラント語根-漢字対応表_スニペット用最小限.csv"
+PEJVO_PIV_20260620_CSV = ROOT / "data" / "pejvo_piv_20260620_reverter.csv"
 
-def create_kanji_to_esperanto_dict(df):
-    """创建汉字→世界语词根的字典"""
-    kanji_dict = {}
-    max_length = 0
-    
-    for _, row in df.iterrows():
-        esperanto = str(row['esperanto']).strip()
-        kanji = str(row['kanji']).strip()
-        
-        # 跳过空值或nan
-        if pd.isna(kanji) or kanji == '' or kanji == 'nan':
-            continue
-            
-        # 将汉字及其后的特殊字符一起作为键
-        kanji_dict[kanji] = esperanto
-        max_length = max(max_length, len(kanji))
-    
-    return kanji_dict, max_length
+DICTIONARY_SOURCES = {
+    "pejvo-piv-20260620": {
+        "label": "PEJVO/PIV 2026-06-20",
+        "path": PEJVO_PIV_20260620_CSV,
+        "description": "新的汉字分配方案。将带上标识别符的汉字表记还原为词根。",
+    },
+    # ID は後方互換（セッションキー）のため "legacy-minimal" のまま。中身は
+    # 現行の漢字割当（全語根）を2列スニペット形式で再生成済み。
+    "legacy-minimal": {
+        "label": "代码片段用两列CSV（现行分配）",
+        "path": LEGACY_CSV,
+        "description": "以两列（世界语词根,汉字）收录现行汉字分配的CSV。转换结果与 PEJVO/PIV 2026-06-20 版相同。",
+    },
+}
+DEFAULT_DICTIONARY_ID = "pejvo-piv-20260620"
+CONVERTED_TEXT_KEY = "converted_text"
+CONVERTED_INPUT_KEY = "converted_input_text"
+CONVERTED_SOURCE_KEY = "converted_source_signature"
 
-def convert_kanji_esperanto_to_alphabet(text, kanji_dict, max_length):
-    """将汉字化世界语转换为字母世界语"""
-    result = []
-    i = 0
-    
-    while i < len(text):
-        # 保留空白字符
-        if text[i].isspace():
-            result.append(text[i])
-            i += 1
-            continue
-        
-        # 保留ASCII字符（字母、数字、符号）
-        if ord(text[i]) < 128 or text[i] in '.,!?;:\'"()[]{}+-*/<>=':
-            result.append(text[i])
-            i += 1
-            continue
-        
-        # 保留世界语特殊字符（ĉ, ĝ, ĥ, ĵ, ŝ, ŭ等）
-        if text[i] in 'ĉĈĝĜĥĤĵĴŝŜŭŬ':
-            result.append(text[i])
-            i += 1
-            continue
-        
-        # 查找汉字及其后的特殊字符（最长匹配）
-        found = False
-        # 检查到字典中最长条目的长度（从长到短）
-        for length in range(min(max_length, len(text) - i), 0, -1):
-            substring = text[i:i+length]
-            if substring in kanji_dict:
-                result.append(kanji_dict[substring])
-                i += length
-                found = True
-                break
-        
-        if not found:
-            # 如果在字典中未找到，则保持原样
-            result.append(text[i])
-            i += 1
-    
-    # 全部转换为小写
-    converted_text = ''.join(result).lower()
-    return converted_text
+# Fold ONLY ASCII A-Z. The 20 correlative keys (何a/全o/无u/某e/那o …) store their suffix
+# vowel in lowercase, so an uppercased vowel in the input (sentence-start / auto-capitalize)
+# would otherwise fail to match. Verified that no dictionary key contains uppercase ASCII,
+# so this never breaks a match; kanji and superscript identifiers (ᴬᴰ…) are left untouched.
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
-# 标题
-st.title("🔤 汉字化世界语 → 字母转换器")
-st.markdown("---")
+# Defensive cap for user-uploaded custom dictionaries (the bundled dict is ~0.17 MB).
+# Streamlit's default maxUploadSize is 200 MB; a few-MB CSV can still hold millions of rows
+# and freeze the worker, so reject oversized uploads before parsing.
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
-# 侧边栏
-with st.sidebar:
-    st.header("📋 CSV文件设置")
-    
-    use_custom_csv = st.checkbox("使用自定义CSV文件", value=False)
-    
-    if use_custom_csv:
-        uploaded_file = st.file_uploader(
-            "上传世界语词根-汉字对照表",
-            type=['csv'],
-            help="CSV格式：世界语词根,汉字"
+
+@dataclass(frozen=True)
+class MappingEntry:
+    kanji: str
+    esperanto: str
+    priority: int
+    source_order: int
+
+
+@dataclass(frozen=True)
+class MappingIndex:
+    by_length: Dict[int, Dict[str, str]]
+    lengths_desc: List[int]
+    entry_count: int
+
+    @property
+    def max_length(self) -> int:
+        return self.lengths_desc[0] if self.lengths_desc else 0
+
+
+def read_assignment_csv(source) -> pd.DataFrame:
+    raw = pd.read_csv(source, header=None, dtype=str, keep_default_na=False)
+    if raw.shape[1] < 2:
+        raise ValueError("CSV must have at least two columns: esperanto, kanji")
+
+    first_row = [str(value).strip().lower() for value in raw.iloc[0].tolist()]
+    esperanto_headers = {"esperanto", "エスペラント語根", "語根", "世界语词根", "词根"}
+    kanji_headers = {"kanji", "漢字", "漢字表記", "汉字", "汉字表记"}
+    priority_headers = {"priority", "優先順位", "漢字化優先順位", "优先级"}
+    has_header = any(value in esperanto_headers for value in first_row) and any(
+        value in kanji_headers for value in first_row
+    )
+    if has_header:
+        header = first_row
+        raw = raw.iloc[1:].reset_index(drop=True)
+        esperanto_col = next(index for index, value in enumerate(header) if value in esperanto_headers)
+        kanji_col = next(index for index, value in enumerate(header) if value in kanji_headers)
+        priority_col = next(
+            (index for index, value in enumerate(header) if value in priority_headers),
+            None,
         )
     else:
-        uploaded_file = None
-        st.info("使用默认CSV文件")
-    
-    st.markdown("---")
-    st.markdown("### 📖 使用方法")
-    st.markdown("""
-    1. **CSV文件**：选择默认或自定义CSV
-    2. **输入**：输入汉字化世界语文本
-    3. **转换**：点击转换按钮
-    4. **结果**：显示字母世界语文本
-    """)
+        esperanto_col = 0
+        kanji_col = 1
+        priority_col = 2 if raw.shape[1] >= 3 else None
 
-# 主要内容
-col1, col2 = st.columns(2)
+    data = {
+        "esperanto": raw.iloc[:, esperanto_col],
+        "kanji": raw.iloc[:, kanji_col],
+    }
+    if priority_col is not None:
+        data["priority"] = raw.iloc[:, priority_col]
+    else:
+        data["priority"] = range(len(raw))
+    return pd.DataFrame(data)
 
-with col1:
-    st.subheader("📝 输入（汉字化世界语）")
-    
-    # 默认示例文本
-    default_text = """我 听is, ke 间 反更 比 周o 和 从 二 多样aj 人ʜoj 内 反同aj 处ʟoj, ke kumino 很 好e 适as 为 la 羊物a 大盘o "jingisukan".
-我 实际e 试is kuminon 共 jingisukan, 和 我 全e 同意as: kumino 真e 好e 协议as kun la 羊物a 大盘o.
-从 今, 何时 我 吃os jingisukan, 我 决is 全时 辛i la 肉ᴠon 以 kumino."""
-    
-    input_text = st.text_area(
-        "请输入汉字化世界语文本",
-        value=default_text,
-        height=300,
-        help="可以输入混有汉字和字母的文本"
+
+@st.cache_data(show_spinner=False)
+def read_assignment_csv_from_path(path_text: str, mtime_ns: int) -> pd.DataFrame:
+    return read_assignment_csv(Path(path_text))
+
+
+def load_dictionary_source(source_id: str) -> pd.DataFrame:
+    source = DICTIONARY_SOURCES[source_id]
+    path = source["path"]
+    if not path.exists():
+        raise FileNotFoundError(f"未找到字典文件: {path}")
+    return read_assignment_csv_from_path(str(path), path.stat().st_mtime_ns)
+
+
+def _priority(value, fallback: int) -> int:
+    try:
+        # Parse via float() so a custom CSV that writes priorities as '1.0' is honoured
+        # rather than silently dropped to source order.
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def create_mapping_entries(df: pd.DataFrame) -> List[MappingEntry]:
+    entries: List[MappingEntry] = []
+    for source_order, row in df.iterrows():
+        esperanto = str(row.get("esperanto", "")).strip().lower()
+        kanji = str(row.get("kanji", "")).strip()
+        if not esperanto or not kanji or kanji.lower() == "nan":
+            continue
+        entries.append(
+            MappingEntry(
+                kanji=kanji,
+                esperanto=esperanto,
+                priority=_priority(row.get("priority"), int(source_order)),
+                source_order=int(source_order),
+            )
+        )
+    return entries
+
+
+def build_mapping_index(df: pd.DataFrame) -> MappingIndex:
+    entries = create_mapping_entries(df)
+    entries.sort(key=lambda entry: (-len(entry.kanji), entry.priority, entry.source_order))
+
+    by_length: Dict[int, Dict[str, str]] = {}
+    for entry in entries:
+        bucket = by_length.setdefault(len(entry.kanji), {})
+        if entry.kanji not in bucket:
+            bucket[entry.kanji] = entry.esperanto
+
+    return MappingIndex(
+        by_length=by_length,
+        lengths_desc=sorted(by_length.keys(), reverse=True),
+        entry_count=sum(len(bucket) for bucket in by_length.values()),
     )
 
-with col2:
-    st.subheader("✅ 输出（字母世界语）")
-    
-    # 加载CSV文件
-    if use_custom_csv and uploaded_file is not None:
-        try:
-            df = pd.read_csv(uploaded_file, header=None, names=['esperanto', 'kanji'])
-            st.success("✓ 已加载自定义CSV文件")
-        except Exception as e:
-            st.error(f"CSV文件加载失败：{e}")
-            df = None
-    else:
-        df = load_default_csv()
-        if df is not None:
-            st.success("✓ 已加载默认CSV文件")
-    
-    # 转换处理
-    if df is not None and st.button("🔄 转换", type="primary", use_container_width=True):
-        with st.spinner("转换中..."):
-            kanji_dict, max_length = create_kanji_to_esperanto_dict(df)
-            
-            if kanji_dict:
-                converted_text = convert_kanji_esperanto_to_alphabet(input_text, kanji_dict, max_length)
-                
-                st.text_area(
-                    "转换结果",
-                    value=converted_text,
-                    height=300,
-                    help="全部小写的世界语文本"
-                )
-                
-                # 下载按钮
-                st.download_button(
-                    label="📥 下载文本",
-                    data=converted_text,
-                    file_name="converted_esperanto.txt",
-                    mime="text/plain",
-                    use_container_width=True
-                )
-                
-                # 统计信息
-                st.markdown("---")
-                st.markdown("### 📊 统计")
-                col_stat1, col_stat2, col_stat3, col_stat4 = st.columns(4)
-                with col_stat1:
-                    st.metric("输入字符数", len(input_text))
-                with col_stat2:
-                    st.metric("输出字符数", len(converted_text))
-                with col_stat3:
-                    st.metric("字典条目数", len(kanji_dict))
-                with col_stat4:
-                    st.metric("最长条目", f"{max_length}字符")
-            else:
-                st.error("字典创建失败")
-    else:
-        st.info("👆 请点击转换按钮")
 
-# 页脚
-st.markdown("---")
-with st.expander("ℹ️ 关于本应用"):
-    st.markdown("""
-    ### 汉字化世界语 → 字母转换应用
-    
-    本应用是一个将用汉字表示的世界语词根还原为原始字母表示的工具。
-    
-    **特点：**
-    - 可使用默认对照表，也可上传自定义CSV文件
-    - 支持汉字和字母混合的文本
-    - 正确处理特殊字符（ʜ, ɪ, ʟ, ᴠ等）
-    - 转换结果全部输出为小写
-    
-    **CSV文件格式：**
-    ```
-    世界语词根,汉字
-    mi,我
-    aŭd,听
-    kun,共
-    ```
-    
-    **关于世界语：**
-    世界语（Esperanto）是一种人工语言，旨在成为国际辅助语言。
-    本工具可以帮助您将汉字化的世界语文本转换回标准的字母形式。
-    """)
+def dataframe_to_mapping_records(df: pd.DataFrame) -> tuple[tuple[str, str, str], ...]:
+    # Vectorized column extraction instead of df.iterrows() (which materialises a Series per
+    # row). This builds the cache key on every Streamlit rerun, so it must be cheap; the
+    # tuple output is byte-identical to the previous per-row construction.
+    def column(name: str) -> list[str]:
+        if name in df.columns:
+            return [str(value) for value in df[name].tolist()]
+        return [""] * len(df)
+
+    return tuple(zip(column("esperanto"), column("kanji"), column("priority")))
+
+
+@st.cache_data(show_spinner=False)
+def build_mapping_index_cached(records: tuple[tuple[str, str, str], ...]) -> MappingIndex:
+    df = pd.DataFrame(records, columns=["esperanto", "kanji", "priority"])
+    return build_mapping_index(df)
+
+
+def convert_kanji_esperanto_to_alphabet(text: str, mapping: MappingIndex) -> str:
+    # Make the ASCII portion case-insensitive so uppercased correlative suffix vowels still
+    # match (e.g. 全O -> ĉio, not the base 全 -> integro). The output is fully lowercased anyway.
+    text = text.translate(_ASCII_LOWER)
+    result: List[str] = []
+    i = 0
+    while i < len(text):
+        matched = False
+        for length in mapping.lengths_desc:
+            if length > len(text) - i:
+                continue
+            substring = text[i : i + length]
+            replacement = mapping.by_length[length].get(substring)
+            if replacement is None:
+                continue
+            result.append(replacement)
+            i += length
+            matched = True
+            break
+
+        if not matched:
+            result.append(text[i])
+            i += 1
+
+    return "".join(result).lower()
+
+
+def load_selected_dataframe(source_id: str, uploaded_file) -> pd.DataFrame | None:
+    try:
+        if source_id == "custom":
+            if uploaded_file is None:
+                return None
+            size = getattr(uploaded_file, "size", 0) or 0
+            if size > MAX_UPLOAD_BYTES:
+                st.error(
+                    f"上传的CSV文件过大（{size / 1024 / 1024:.1f} MB）。"
+                    f"请控制在 {MAX_UPLOAD_BYTES // 1024 // 1024} MB 以内。"
+                )
+                return None
+            return read_assignment_csv(uploaded_file)
+        return load_dictionary_source(source_id)
+    except Exception as exc:
+        st.error(f"对照表读取失败: {exc}")
+        return None
+
+
+def dictionary_options() -> List[str]:
+    return list(DICTIONARY_SOURCES.keys()) + ["custom"]
+
+
+def dictionary_label(source_id: str) -> str:
+    if source_id == "custom":
+        return "自定义 CSV"
+    return DICTIONARY_SOURCES[source_id]["label"]
+
+
+def selected_source_signature(source_id: str, uploaded_file) -> str:
+    if source_id != "custom":
+        # Fold the file mtime into the signature so an on-disk dictionary change invalidates a
+        # previously-converted result (otherwise it would still show as "current").
+        path = DICTIONARY_SOURCES.get(source_id, {}).get("path")
+        try:
+            return f"{source_id}:{path.stat().st_mtime_ns}" if path is not None else source_id
+        except OSError:
+            return source_id
+    if uploaded_file is None:
+        return "custom:none"
+    size = getattr(uploaded_file, "size", "")
+    name = getattr(uploaded_file, "name", "uploaded.csv")
+    return f"custom:{name}:{size}"
+
+
+def render_sidebar() -> tuple[str, object | None]:
+    with st.sidebar:
+        st.header("汉字分配方案")
+        source_id = st.selectbox(
+            "用于转换的分配方案",
+            dictionary_options(),
+            index=dictionary_options().index(DEFAULT_DICTIONARY_ID),
+            format_func=dictionary_label,
+        )
+
+        uploaded_file = None
+        if source_id == "custom":
+            uploaded_file = st.file_uploader(
+                "上传对照表 CSV",
+                type=["csv"],
+                help="CSV格式：esperanto,kanji 或 esperanto,kanji,priority",
+            )
+        else:
+            st.caption(DICTIONARY_SOURCES[source_id]["description"])
+
+        st.markdown("---")
+        st.markdown("### 使用方法")
+        st.markdown(
+            """
+            1. 选择分配方案。
+            2. 输入汉字化世界语文本。
+            3. 点击转换按钮。
+            4. 还原为小写字母词根。
+            """
+        )
+        st.caption("转换按「含上标识别符的汉字表记长度降序、同长度时 priority 升序」进行。")
+
+    return source_id, uploaded_file
+
+
+def sample_text() -> str:
+    return (
+        "何时 西o 遇as 东on 和ᴷ 上置as 东an 衣on, 一 唯a 语o 获as 二 显ojn "
+        "— 两 美ajn —, 和ᴷ 生成as 新a 解o."
+    )
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="汉字化世界语 → 字母转换器",
+        page_icon="🔤",
+        layout="wide",
+    )
+
+    st.title("🔤 汉字化世界语 → 字母转换器")
+    st.caption(
+        "📖 项目指南: "
+        "[中文](https://takatakatake.github.io/kanji_assign/index.zh.html) / "
+        "[日本語](https://takatakatake.github.io/kanji_assign/index.html) / "
+        "[한국어](https://takatakatake.github.io/kanji_assign/index.ko.html)"
+    )
+    st.markdown("---")
+
+    source_id, uploaded_file = render_sidebar()
+    df = load_selected_dataframe(source_id, uploaded_file)
+    source_signature = selected_source_signature(source_id, uploaded_file)
+
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("📝 输入（汉字化世界语）")
+        input_text = st.text_area(
+            "汉字化世界语文本",
+            value=sample_text(),
+            height=320,
+            help="请输入汉字与字母混合的文本。",
+        )
+
+    with col2:
+        st.subheader("✅ 输出（字母世界语）")
+        if df is None:
+            st.info("请选择或上传对照表。")
+            return
+
+        mapping = build_mapping_index_cached(dataframe_to_mapping_records(df))
+        st.success(f"已加载 {dictionary_label(source_id)}")
+
+        if st.button("🔄 转换", type="primary", use_container_width=True):
+            converted_text = convert_kanji_esperanto_to_alphabet(input_text, mapping)
+            st.session_state[CONVERTED_TEXT_KEY] = converted_text
+            st.session_state[CONVERTED_INPUT_KEY] = input_text
+            st.session_state[CONVERTED_SOURCE_KEY] = source_signature
+
+        converted_text = st.session_state.get(CONVERTED_TEXT_KEY, "")
+        result_is_current = (
+            st.session_state.get(CONVERTED_INPUT_KEY) == input_text
+            and st.session_state.get(CONVERTED_SOURCE_KEY) == source_signature
+        )
+
+        if converted_text:
+            if not result_is_current:
+                st.warning("输入或分配方案已更改，请重新转换。")
+            st.text_area(
+                "转换结果",
+                value=converted_text,
+                height=320,
+                help="输出为全小写的世界语词根。",
+            )
+            st.download_button(
+                label="📥 下载文本",
+                data=converted_text,
+                file_name="converted_esperanto.txt",
+                mime="text/plain",
+                use_container_width=True,
+            )
+
+            if result_is_current:
+                st.markdown("---")
+                col_stat1, col_stat2, col_stat3, col_stat4 = st.columns(4)
+                col_stat1.metric("输入字符数", len(input_text))
+                col_stat2.metric("输出字符数", len(converted_text))
+                col_stat3.metric("字典条目数", mapping.entry_count)
+                col_stat4.metric("最长条目", f"{mapping.max_length}字符")
+        else:
+            st.info("请点击转换按钮。")
+
+    st.markdown("---")
+    with st.expander("ℹ️ 关于本应用"):
+        st.markdown(
+            """
+            本应用将汉字化世界语还原为小写的世界语词根。
+
+            - 支持新的 `PEJVO/PIV 2026-06-20` 分配方案（与日语版共用同一词典，随 monaco 仓库同步更新）。
+            - 也可选择代码片段用两列CSV（现行分配）或自定义 CSV。
+            - 含上标识别符的汉字表记按从长到短优先还原。
+            - 同长度候选按 `priority` 从小到大优先。
+            - 注意：汉字之间没有词根边界，相邻词根连写后可能与更长的键一致
+              （如 酸乳 = acid+lakt 会匹配 jogurt），此时会还原为另一个词。
+            """
+        )
+
+
+if __name__ == "__main__":
+    main()
