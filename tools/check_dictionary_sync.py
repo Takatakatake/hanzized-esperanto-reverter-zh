@@ -30,12 +30,20 @@ logging.getLogger("streamlit.runtime.caching.cache_data_api").setLevel(logging.E
 
 from build_reverter_dictionary_from_all_json import rows_from_all_json  # noqa: E402
 with contextlib.redirect_stderr(io.StringIO()):
-    from esperanto_converter import (  # noqa: E402
-        build_mapping_index,
-        convert_kanji_esperanto_to_alphabet,
-        read_assignment_csv,
-        sample_text,
-    )
+    try:
+        from esperanto_converter import (  # noqa: E402
+            build_mapping_index,
+            convert_kanji_esperanto_to_alphabet,
+            read_assignment_csv,
+            sample_text,
+        )
+    except ModuleNotFoundError:  # zh repo: the app module is esperanto_converter_zh
+        from esperanto_converter_zh import (  # noqa: E402
+            build_mapping_index,
+            convert_kanji_esperanto_to_alphabet,
+            read_assignment_csv,
+            sample_text,
+        )
 
 
 def load_csv_rows(path: Path) -> list[dict[str, str]]:
