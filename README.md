@@ -51,7 +51,7 @@ http://localhost:8501
 
 **输入示例：**
 ```
-我 听is, ke 间 反更 比 周o 和 从 二 多样aj 人ʜoj 内 反同aj 处ʟoj, ke kumino 很 好e 适as 为 la 羊物a 大盘o "jingisukan".
+我 听is, ke 期ᴰᴹ 反更 比 周o 和ᴷ 从 二 杂aj 人oj 内 反同aj 处oj, ke kumino 很 良e 适as 为 la 羊物a 皿o "jingisukan".
 ```
 
 ### 3. 执行转换
@@ -62,7 +62,7 @@ http://localhost:8501
 
 **输出示例：**
 ```
-mi aŭdis, ke inter kontraŭpli ol semajno kaj de du multaj homoj inter kontraŭsamaj lokoj, ke kumino tre bone taŭgas por la ŝafaĵa grandplado "jingisukan".
+mi aŭdis, ke dum malpli ol semajno kaj de du diversaj homoj en malsamaj lokoj, ke kumino tre bone taŭgas por la ŝafaĵa plado "jingisukan".
 ```
 
 ### 5. 下载（可选）
@@ -77,7 +77,7 @@ mi aŭdis, ke inter kontraŭpli ol semajno kaj de du multaj homoj inter kontraŭ
 mi,我
 aŭd,听
 kun,共
-inter,内
+en,内
 ```
 
 ### 格式详情
@@ -87,13 +87,13 @@ inter,内
 - **编码**：UTF-8
 
 ### 关于特殊字符
-当同一个汉字对应多个词根时，使用特殊字符进行区分：
+当同一个汉字对应多个词根时，最常用的词根保留不带标记的汉字（如 人=hom、处=lok、肉=viand），其余用上标识别符区分：
 
 ```csv
-oni,人ᴏ
-hom,人ʜ
-lok,处ʟ
-viand,肉ᴠ
+oni,人ᴼ
+person,人ᴾ
+kaj,和ᴷ
+akord,和ᴬ
 ```
 
 ## 工作原理
@@ -109,7 +109,7 @@ viand,肉ᴠ
 ### 找不到默认CSV文件
 请将CSV文件放在以下路径：
 ```
-/mnt/user-data/uploads/エスペラント語根-漢字対応表_スニペット用最小限.csv
+./エスペラント語根-漢字対応表_スニペット用最小限.csv（与 esperanto_converter_zh.py 同目录）
 ```
 
 或者在侧边栏勾选"使用自定义CSV文件"，上传您自己的CSV文件。
@@ -125,7 +125,7 @@ viand,肉ᴠ
 
 **输入（汉字化世界语）：**
 ```
-我 听is, ke kumino 很 好e 适as 为 la 羊物a 大盘o.
+我 听is, ke kumino 很 良e 适as 为 la 羊物a 皿o.
 ```
 
 **输出（字母世界语）：**
@@ -134,7 +134,7 @@ mi aŭdis, ke kumino tre bone taŭgas por la ŝafaĵa plado.
 ```
 
 **中文翻译：**
-"我听说，孜然非常适合羊肉大盘（料理）。"
+"我听说，孜然非常适合羊肉料理。"
 
 ## 关于世界语
 
@@ -148,4 +148,4 @@ mi aŭdis, ke kumino tre bone taŭgas por la ŝafaĵa plado.
 
 ---
 创建日期：2025年10月2日
-版本：1.0（中文版）
+版本：2.0（中文版，核心与日语版 kanjized-esperanto-reverter 同步）
